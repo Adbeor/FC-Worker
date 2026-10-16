@@ -141,10 +141,16 @@ def model_configure(freecad_file_path: str, attributes: dict, obj_file_path: str
             xml_root = ET.parse(f"{tmp_dir}/Document.xml")
 
             visible_objects_names = get_visible_objects(xml_root_gui)
-            logger.debug(f"Visible objects: {visible_objects_names}")
+            container_types = ["Part::Compound", "Part::Compound2", "App::LinkGroup", "App::Part", "App::DocumentObjectGroup", "Assembly::AssemblyObject"]
             objs_without_brps = []
             for obj_name in visible_objects_names:
                 obj = doc.getObject(obj_name)
+                if not obj:
+                    continue
+                is_container = not set(obj.getAllDerivedFrom()).isdisjoint(set(container_types))
+                has_children = bool(getattr(obj, "Links", None) or getattr(obj, "ElementList", None) or getattr(obj, "Group", None))
+                if is_container and has_children:
+                    continue
                 if hasattr(obj, "Shape") and set(obj.getAllDerivedFrom()).isdisjoint(set(exclude_objs)) and is_obj_have_part_file(obj_name, xml_root) is False:
                     objs_without_brps.append(obj)
 

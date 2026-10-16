@@ -30,6 +30,7 @@ COMMANDS_EXTENSION = {
 def export_command(event, command):
 
     attributes = event.get("attributes", {})
+    selected_objects = event.get("selectedObjects", [])
 
     # Getting signed url to download the file
     _id = event.get("id")
@@ -74,7 +75,7 @@ def export_command(event, command):
 
         if pathlib.Path(input_file).suffix.upper() == ".FCSTD":
             download_assemblies(_id, input_file, tmp_dir, headers)
-        export_model_cmd(input_file, attributes, output_file)
+        export_model_cmd(input_file, attributes, output_file, selected_objects)
 
         logger.info("Starting pushing generated mesh to upload endpoint")
         res = requests.post(
@@ -125,7 +126,7 @@ def export_command(event, command):
     return {"Status": "OK"}
 
 
-def export_model_cmd(input_file_path: str, attributes: dict, export_file_path: str):
+def export_model_cmd(input_file_path: str, attributes: dict, export_file_path: str, selected_objects: list = None):
     try:
         doc = open_doc_in_freecad(input_file_path)
 
@@ -135,6 +136,6 @@ def export_model_cmd(input_file_path: str, attributes: dict, export_file_path: s
             if attributes:
                 update_model(attribute_obj, initial_attributes, attributes)
 
-        export_model(doc, pathlib.Path(export_file_path))
+        export_model(doc, pathlib.Path(export_file_path), selected_objects)
     finally:
         FreeCAD.closeDocument(FreeCAD.ActiveDocument.Name)
