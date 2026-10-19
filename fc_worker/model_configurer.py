@@ -94,11 +94,12 @@ def model_configurer_command(event, context):
             raise Exception("Give input file format not supported yet.")
 
         logger.debug("Uploading generated model")
-        res = requests.post(
-            url=UPLOAD_ENDPOINT,
-            headers=headers,
-            files={"file": open(output_file, "rb")}
-        )
+        with open(output_file, "rb") as f:
+            res = requests.post(
+                url=UPLOAD_ENDPOINT,
+                headers=headers,
+                files={"file": f}
+            )
         if not res.ok:
             logger.debug("Request is not OK")
             logger.debug(str(res.text))
@@ -133,12 +134,16 @@ def model_configure(freecad_file_path: str, attributes: dict, obj_file_path: str
         logger.info(f"Link Files: {str(link_files)}")
         doc = FreeCAD.openDocument(str(freecad_file_path))
         FreeCAD.setActiveDocument(doc.Name)
-        with tempfile.TemporaryDirectory() as tmp_dir:
+        with tempfile.TemporaryDirectory() as root_temp_dir:
+            # Create nested directories to handle ".." path in linked files
+            relative_nested_dir_path = "/".join([str(uuid.uuid4()) for _ in range(NUM_OF_PARENT_DIRECTORY_STEPS)])
+            temp_dir = f"{root_temp_dir}/{relative_nested_dir_path}"
+            os.makedirs(temp_dir)
             with zipfile.ZipFile(freecad_file_path, "r") as zip_ref:
-                zip_ref.extractall(tmp_dir)
+                zip_ref.extractall(temp_dir)
 
-            xml_root_gui = ET.parse(f"{tmp_dir}/GuiDocument.xml")
-            xml_root = ET.parse(f"{tmp_dir}/Document.xml")
+            xml_root_gui = ET.parse(f"{temp_dir}/GuiDocument.xml")
+            xml_root = ET.parse(f"{temp_dir}/Document.xml")
 
             visible_objects_names = get_visible_objects(xml_root_gui)
             container_types = ["Part::Compound", "Part::Compound2", "App::LinkGroup", "App::Part", "App::DocumentObjectGroup", "Assembly::AssemblyObject"]
@@ -156,56 +161,40 @@ def model_configure(freecad_file_path: str, attributes: dict, obj_file_path: str
 
             logger.debug(f"Objects without brep: {[i.Name for i in objs_without_brps]}")
 
-            # support Path objects
-            # path_objs = get_path_main_object(doc)
-            # create_path_shape_objects(path_objs)
-
             attribute_obj = get_app_varset_obj(doc) or get_property_bag_obj(doc)
             if attribute_obj:
                 initial_attributes = get_property_data(attribute_obj)
                 if attributes:
                     update_model(attribute_obj, initial_attributes, attributes)
-            # FIXME: In AWS Lambda side, doc.save() throwing below error when object have PropertyFileIncluded.
-            #  fc_worker.model_configurer- 159: ERROR: {'sclassname': 'N4Base15FileSystemErrorE', 'sErrMsg': "PropertyFileIncluded::SaveDocFile(): File '/MainBoard-20251.wrl' in transient directory doesn't exist.", 'sfile': '', 'iline': 0, 'sfunction': '', 'swhat': "PropertyFileIncluded::SaveDocFile(): File '/MainBoard-20251.wrl' in transient directory doesn't exist.", 'btranslatable': False, 'breported': False}
-            try:
-                logger.debug("Before saving doc")
-                doc.save()
-                logger.debug("Doc successfully saved.")
-            except Exception as ex:
-                logger.error(str(ex))
+                    # Re-extract updated Document.xml / BRep files if attributes modified the document
+                    try:
+                        logger.debug("Before saving doc")
+                        doc.save()
+                        logger.debug("Doc successfully saved.")
+                        with zipfile.ZipFile(freecad_file_path, "r") as zip_ref:
+                            zip_ref.extractall(temp_dir)
+                    except Exception as ex:
+                        logger.error(str(ex))
 
-            with tempfile.TemporaryDirectory() as temp_dir:
-                # Create nested directories to handle ".." path in linked files
-                relative_nested_dir_path = "/".join([str(uuid.uuid4()) for _ in range(NUM_OF_PARENT_DIRECTORY_STEPS)])
-                temp_dir = f"{temp_dir}/{relative_nested_dir_path}"
-                os.makedirs(temp_dir)
-                with zipfile.ZipFile(freecad_file_path, "r") as zip_ref:
-                    zip_ref.extractall(temp_dir)
-                brep_folder = os.path.join(temp_dir, "breps")
-                os.mkdir(brep_folder)
-                for obj in objs_without_brps:
-                    Part.export([Part.show(obj.Shape)], os.path.join(brep_folder, f"lens_{obj.Name}.brp"))
+            brep_folder = os.path.join(temp_dir, "breps")
+            os.mkdir(brep_folder)
+            for obj in objs_without_brps:
+                Part.export([Part.show(obj.Shape)], os.path.join(brep_folder, f"lens_{obj.Name}.brp"))
 
-                for file in link_files:
-                    file_path = file.split("/", 3 + NUM_OF_PARENT_DIRECTORY_STEPS)
-                    relative_file_path = pathlib.Path(file_path[-1])
-                    new_file_path = f"{temp_dir}/{relative_file_path.parent}"
-                    if not os.path.exists(new_file_path):
-                        os.makedirs(new_file_path)
-                    os.symlink(
-                        file,
-                        f"{temp_dir}/{relative_file_path}"
-                    )
+            for file in link_files:
+                file_path = file.split("/", 3 + NUM_OF_PARENT_DIRECTORY_STEPS)
+                relative_file_path = pathlib.Path(file_path[-1])
+                new_file_path = f"{temp_dir}/{relative_file_path.parent}"
+                if not os.path.exists(new_file_path):
+                    os.makedirs(new_file_path)
+                os.symlink(
+                    file,
+                    f"{temp_dir}/{relative_file_path}"
+                )
 
-                for file in os.listdir(tmp_dir):
-                    if file not in os.listdir(temp_dir):
-                        os.symlink(
-                            f"{tmp_dir}/{file}",
-                            f"{temp_dir}/{file}"
-                        )
-                logger.debug("Before generating fcstd file for viewer")
-                createDocument(os.path.join(temp_dir, "Document.xml"), str(obj_file_path))
-                logger.debug("File successfully generated for viewer")
+            logger.debug("Before generating fcstd file for viewer")
+            createDocument(os.path.join(temp_dir, "Document.xml"), str(obj_file_path))
+            logger.debug("File successfully generated for viewer")
     finally:
         FreeCAD.closeDocument(FreeCAD.ActiveDocument.Name)
 
