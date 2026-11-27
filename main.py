@@ -46,6 +46,7 @@ class ModelPayload(BaseModel):
     attributes: dict = {}
     isSharedModel: bool | None = None
     sharedModelId: str | None = None
+    selectedObjects: list[str] = []
     script: str | None = None
     executionId: str | None = None
 
