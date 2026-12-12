@@ -128,7 +128,18 @@ def model_configurer_command(event, context):
 
 
 def model_configure(freecad_file_path: str, attributes: dict, obj_file_path: str, link_files: list):
-    exclude_objs = ["App::Plane", "App::Origin"]
+    exclude_objs = [
+        "App::Plane",
+        "App::Origin",
+        "App::Line",
+        "App::Point",
+        "Part::Datum",
+        "Part::DatumPlane",
+        "Part::DatumLine",
+        "Part::DatumPoint",
+        "Sketcher::SketchObject",
+        "App::Link",
+    ]
     initial_attributes = {}
     try:
         logger.info(f"Link Files: {str(link_files)}")
