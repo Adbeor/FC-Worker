@@ -22,6 +22,7 @@ from .assemblies_handler import download_assemblies, download_kicad_models
 from .kicad_converter import convert_kicad_pcb
 from .utils.generic_utils import get_property_bag_obj, get_app_varset_obj, get_property_data, update_model, get_visible_objects, is_obj_have_part_file
 from .utils.project_utility import createDocument
+from .utils.glb_builder import build_glb_from_freecad_doc, build_glb_from_step_file
 
 logger = logging.getLogger(__name__)
 
@@ -60,12 +61,35 @@ def model_configurer_command(event, context):
 
     with tempfile.TemporaryDirectory() as tmp_dir:
 
-        output_file = f"{tmp_dir}/{_id}_generated.FCSTD"
+        glb_output_file = f"{tmp_dir}/{_id}_generated.GLB"
+        fcstd_output_file = f"{tmp_dir}/{_id}_generated.FCSTD"
+        step_output_file = f"{tmp_dir}/{_id}_generated.STEP"
+        output_file = fcstd_output_file
+        generated_ext = "FCSTD"
         file_suffix = file_name.suffix.upper()
         warnings = None
+
         if file_suffix == ".OBJ":
+            output_file = fcstd_output_file
+            generated_ext = "FCSTD"
             with open(output_file, "wb") as ff:
                 ff.write(file_data)
+        elif file_suffix in (".STEP", ".STP"):
+            input_file = f"{tmp_dir}/{file_name.name}"
+            with open(input_file, "wb") as f:
+                f.write(file_data)
+            try:
+                logger.info(f"Pre-tessellating STEP to GLB for {_id}")
+                stats = build_glb_from_step_file(input_file, glb_output_file)
+                logger.info(f"STEP->GLB succeeded for {_id}: {stats}")
+                output_file = glb_output_file
+                generated_ext = "GLB"
+            except Exception as ex:
+                logger.warning(f"STEP->GLB failed for {_id}, falling back to raw STEP: {ex}")
+                with open(step_output_file, "wb") as ff:
+                    ff.write(file_data)
+                output_file = step_output_file
+                generated_ext = "STEP"
         elif file_suffix == ".KICAD_PCB":
             relative_nested_dir_path = "/".join([str(uuid.uuid4()) for _ in range(NUM_OF_PARENT_DIRECTORY_STEPS)])
             nested_dir_path = f"{tmp_dir}/{relative_nested_dir_path}"
@@ -87,7 +111,8 @@ def model_configurer_command(event, context):
             stats = convert_kicad_pcb(input_file, converted)
             if stats["missingModels"]:
                 warnings = {"missingModels": stats["missingModels"]}
-            attributes = model_configure(converted, attributes, output_file, [])
+            attributes, generated_ext = model_configure(converted, attributes, glb_output_file, fcstd_output_file, [])
+            output_file = glb_output_file if generated_ext == "GLB" else fcstd_output_file
         elif file_suffix == ".FCSTD":
             # Create nested directories to handle ".." path in linked files
             relative_nested_dir_path = "/".join([str(uuid.uuid4()) for _ in range(NUM_OF_PARENT_DIRECTORY_STEPS)])
@@ -114,11 +139,12 @@ def model_configurer_command(event, context):
                     "filesAvailable": [f.split("/").pop() for f in files_available],
                     "filesNotAvailable": files_not_available
                 })
-            attributes = model_configure(input_file, attributes, output_file, files_available)
+            attributes, generated_ext = model_configure(input_file, attributes, glb_output_file, fcstd_output_file, files_available)
+            output_file = glb_output_file if generated_ext == "GLB" else fcstd_output_file
         else:
             raise Exception("Give input file format not supported yet.")
 
-        logger.debug("Uploading generated model")
+        logger.debug(f"Uploading generated model ({generated_ext}): {output_file}")
         with open(output_file, "rb") as f:
             res = requests.post(
                 url=UPLOAD_ENDPOINT,
@@ -138,6 +164,7 @@ def model_configurer_command(event, context):
             "isObjGenerated": True,
             "attributes": attributes,
             "generationWarnings": warnings,
+            "generatedFileExtensionForViewer": generated_ext,
         }
 
         headers["Content-Type"] = "application/json"
@@ -148,12 +175,12 @@ def model_configurer_command(event, context):
             data=json.dumps(data),
         )
         if r.ok:
-            logger.info(f"Data pushed for {_id}")
+            logger.info(f"Data pushed for {_id} (viewer ext: {generated_ext})")
 
     return {"Status": "OK"}
 
 
-def model_configure(freecad_file_path: str, attributes: dict, obj_file_path: str, link_files: list):
+def model_configure(freecad_file_path: str, attributes: dict, glb_file_path: str, fcstd_fallback_path: str, link_files: list):
     exclude_objs = [
         "App::Plane",
         "App::Origin",
@@ -167,6 +194,7 @@ def model_configure(freecad_file_path: str, attributes: dict, obj_file_path: str
         "App::Link",
     ]
     initial_attributes = {}
+    generated_ext = "FCSTD"
     try:
         logger.info(f"Link Files: {str(link_files)}")
         doc = FreeCAD.openDocument(str(freecad_file_path))
@@ -179,6 +207,32 @@ def model_configure(freecad_file_path: str, attributes: dict, obj_file_path: str
             with zipfile.ZipFile(freecad_file_path, "r") as zip_ref:
                 zip_ref.extractall(temp_dir)
 
+            attribute_obj = get_app_varset_obj(doc) or get_property_bag_obj(doc)
+            if attribute_obj:
+                initial_attributes = get_property_data(attribute_obj)
+                if attributes:
+                    update_model(attribute_obj, initial_attributes, attributes)
+                    # Re-extract updated Document.xml / BRep files if attributes modified the document
+                    try:
+                        logger.debug("Before saving doc")
+                        doc.save()
+                        logger.debug("Doc successfully saved.")
+                        with zipfile.ZipFile(freecad_file_path, "r") as zip_ref:
+                            zip_ref.extractall(temp_dir)
+                    except Exception as ex:
+                        logger.error(str(ex))
+
+            # Fast path: Pre-tessellate directly in C++ into glTF 2.0 binary (.GLB)
+            try:
+                logger.info("Building pre-tessellated GLB for viewer")
+                glb_stats = build_glb_from_freecad_doc(doc, str(glb_file_path), temp_dir=temp_dir)
+                logger.info(f"GLB generated for viewer: {glb_stats}")
+                generated_ext = "GLB"
+                return (attributes if attributes else initial_attributes), generated_ext
+            except Exception as glb_ex:
+                logger.warning(f"GLB generation failed, falling back to FCSTD viewer output: {glb_ex}")
+
+            # Fallback path: package lightweight .FCSTD for browser WASM importer
             gui_doc_path = f"{temp_dir}/GuiDocument.xml"
             xml_root = ET.parse(f"{temp_dir}/Document.xml")
 
@@ -204,21 +258,6 @@ def model_configure(freecad_file_path: str, attributes: dict, obj_file_path: str
 
             logger.debug(f"Objects without brep: {[i.Name for i in objs_without_brps]}")
 
-            attribute_obj = get_app_varset_obj(doc) or get_property_bag_obj(doc)
-            if attribute_obj:
-                initial_attributes = get_property_data(attribute_obj)
-                if attributes:
-                    update_model(attribute_obj, initial_attributes, attributes)
-                    # Re-extract updated Document.xml / BRep files if attributes modified the document
-                    try:
-                        logger.debug("Before saving doc")
-                        doc.save()
-                        logger.debug("Doc successfully saved.")
-                        with zipfile.ZipFile(freecad_file_path, "r") as zip_ref:
-                            zip_ref.extractall(temp_dir)
-                    except Exception as ex:
-                        logger.error(str(ex))
-
             brep_folder = os.path.join(temp_dir, "breps")
             os.mkdir(brep_folder)
             for obj in objs_without_brps:
@@ -236,10 +275,11 @@ def model_configure(freecad_file_path: str, attributes: dict, obj_file_path: str
                 )
 
             logger.debug("Before generating fcstd file for viewer")
-            createDocument(os.path.join(temp_dir, "Document.xml"), str(obj_file_path))
+            createDocument(os.path.join(temp_dir, "Document.xml"), str(fcstd_fallback_path))
             logger.debug("File successfully generated for viewer")
     finally:
-        FreeCAD.closeDocument(FreeCAD.ActiveDocument.Name)
+        if FreeCAD.ActiveDocument is not None:
+            FreeCAD.closeDocument(FreeCAD.ActiveDocument.Name)
 
     logger.debug("model_configure function completed")
-    return attributes if attributes else initial_attributes
+    return (attributes if attributes else initial_attributes), generated_ext
