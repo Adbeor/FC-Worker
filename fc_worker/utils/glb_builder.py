@@ -580,7 +580,7 @@ class GlbWriter:
             "mode": 4,  # TRIANGLES
         }
 
-    def add_mesh_from_shape(self, name: str, shape, base_rgb, base_transparency: float = 0.0, face_colors=None):
+    def add_mesh_from_shape(self, name: str, shape, base_rgb, base_transparency: float = 0.0, face_colors=None, hd_mode: bool = False):
         """Tessellate a FreeCAD Part.Shape in C++ and append as a glTF mesh."""
         if shape is None or shape.isNull():
             return None
@@ -615,7 +615,7 @@ class GlbWriter:
 
         if use_per_face:
             faces = shape.Faces
-            tol = max(0.05, min(0.35, diag * 0.0005))
+            tol = max(0.015, min(0.08, diag * 0.00015)) if hd_mode else max(0.05, min(0.35, diag * 0.0005))
             buckets = {}  # mat_idx -> [positions_flat, indices_flat, vert_count]
             for f_idx, face in enumerate(faces):
                 try:
@@ -652,23 +652,34 @@ class GlbWriter:
             facets = None
             if MeshPart is not None:
                 try:
-                    if n_faces > 10000:
-                        # STL-converted-to-BRep solids (>10k faces): 99.9% are already flat planar triangles,
-                        # so using fine angular deflection (0.15 rad ~= 42 segs/circle) costs almost zero extra
-                        # triangles while keeping any real analytical cylinders/radii completely round!
-                        lin_defl, ang_defl = 0.15, 0.15
-                    elif n_faces > 500:
-                        # Dense perforated/patterned CAD parts (e.g. filters/screens with 1000+ micro-cylinders):
-                        # moderate angular deflection prevents millions of micro-hole triangles & RAM spikes.
-                        lin_defl, ang_defl = 0.45, 0.32
+                    if hd_mode:
+                        if 500 < n_faces <= 10000:
+                            # Dense perforated filter/screen with 1000+ micro-holes: stay RAM-safe while still sharper
+                            lin_defl, ang_defl, rel = 0.15, 0.15, True
+                        else:
+                            # True HD engineering precision (~157 segments/circle, <= 0.02-0.08mm chord error)
+                            lin_defl = max(0.02, min(0.08, diag * 0.00015))
+                            ang_defl = 0.04
+                            rel = False
                     else:
-                        # Standard CAD parts (<= 500 faces): ~45 segments/circle for crisp holes, shafts & fillets.
-                        lin_defl, ang_defl = 0.12, 0.14
+                        rel = True
+                        if n_faces > 10000:
+                            # STL-converted-to-BRep solids (>10k faces): 99.9% are already flat planar triangles,
+                            # so using fine angular deflection (0.15 rad ~= 42 segs/circle) costs almost zero extra
+                            # triangles while keeping any real analytical cylinders/radii completely round!
+                            lin_defl, ang_defl = 0.15, 0.15
+                        elif n_faces > 500:
+                            # Dense perforated/patterned CAD parts (e.g. filters/screens with 1000+ micro-cylinders):
+                            # moderate angular deflection prevents millions of micro-hole triangles & RAM spikes.
+                            lin_defl, ang_defl = 0.45, 0.32
+                        else:
+                            # Standard CAD parts (<= 500 faces): ~45 segments/circle for crisp holes, shafts & fillets.
+                            lin_defl, ang_defl = 0.12, 0.14
                     mesh_obj = MeshPart.meshFromShape(
                         Shape=shape,
                         LinearDeflection=lin_defl,
                         AngularDeflection=ang_defl,
-                        Relative=True,
+                        Relative=rel,
                     )
                     verts, facets = mesh_obj.Topology
                 except Exception as ex:
@@ -1177,6 +1188,153 @@ def build_glb_from_step_file(step_file_path: str, output_glb_path: str) -> dict:
         ret = Import.insert(str(step_file_path), doc.Name)
         step_gui = _parse_step_import_colors(ret)
         return build_glb_from_freecad_doc(doc, output_glb_path, temp_dir=None, extra_gui_info=step_gui)
+    finally:
+        if doc.Name in FreeCAD.listDocuments():
+            FreeCAD.closeDocument(doc.Name)
+
+
+def build_hd_glb_for_parts(doc, target_names: list, output_glb_path: str, temp_dir: str = None, extra_gui_info: dict = None, max_shapes: int = 24) -> dict:
+    """
+    Build a high-precision (.02-.08mm / 0.04rad) mini-.glb containing ONLY the requested CAD
+    part(s) or group leaf shapes, in their exact local unplaced frames for zero-drift hot-swap.
+    """
+    gui_info = _parse_gui_document(temp_dir) if temp_dir else {}
+    if extra_gui_info:
+        for k, v in extra_gui_info.items():
+            if k not in gui_info:
+                gui_info[k] = v
+
+    all_objs = list(doc.Objects)
+    by_name = {o.Name: o for o in all_objs}
+    by_label = {}
+    for o in all_objs:
+        lbl = getattr(o, "Label", "")
+        if lbl and lbl not in by_label:
+            by_label[lbl] = o
+
+    # Resolve Body Tip appearances
+    for obj in all_objs:
+        if getattr(obj, "TypeId", "") == "PartDesign::Body":
+            info = gui_info.setdefault(obj.Name, {
+                "visible": True, "color": None, "transparency": 0.0,
+                "face_colors": [], "override_material": False, "display_mode_body": 0,
+            })
+            tip = getattr(obj, "Tip", None)
+            if info.get("display_mode_body", 0) == 0 and tip is not None and tip.Name in gui_info:
+                tip_info = gui_info[tip.Name]
+                if tip_info.get("face_colors"):
+                    info["face_colors"] = tip_info["face_colors"]
+                if tip_info.get("color"):
+                    info["color"] = tip_info["color"]
+                if tip_info.get("transparency", 0.0) > 0:
+                    info["transparency"] = tip_info["transparency"]
+
+    def resolve_link_target(obj, depth=0):
+        if obj is None or depth > 10:
+            return None
+        target = getattr(obj, "LinkedObject", None)
+        if isinstance(target, (tuple, list)) and target:
+            target = target[0]
+        if target is None:
+            return None
+        if _is_link(target):
+            return resolve_link_target(target, depth + 1)
+        return target
+
+    # Map resolved shape obj.Name -> set of requested aliases (including App::Link names)
+    resolved_shapes = {}  # shape_name -> (shape_obj, set_of_aliases)
+
+    def collect_targets(obj, alias_name=None, depth=0):
+        if obj is None or depth > 8 or len(resolved_shapes) >= max_shapes:
+            return
+        tid = getattr(obj, "TypeId", "")
+        if tid in EXCLUDE_TYPES:
+            return
+        if _is_link(obj):
+            target = resolve_link_target(obj)
+            if target is not None:
+                collect_targets(target, alias_name=alias_name or obj.Name, depth=depth + 1)
+                # Also record obj.Name as alias on resolved shapes
+                if target.Name in resolved_shapes:
+                    resolved_shapes[target.Name][1].add(obj.Name)
+                return
+        if _is_container(obj):
+            children = _get_container_children(obj)
+            if children:
+                for ch in children:
+                    if len(resolved_shapes) >= max_shapes:
+                        break
+                    collect_targets(ch, alias_name=None, depth=depth + 1)
+                return
+        shape = getattr(obj, "Shape", None)
+        if shape is not None and not shape.isNull():
+            entry = resolved_shapes.get(obj.Name)
+            if entry is None:
+                aliases = {obj.Name}
+                if alias_name:
+                    aliases.add(alias_name)
+                resolved_shapes[obj.Name] = (obj, aliases)
+            elif alias_name:
+                entry[1].add(alias_name)
+
+    for raw_name in (target_names or []):
+        if not raw_name:
+            continue
+        obj = by_name.get(raw_name) or by_label.get(raw_name)
+        if obj is not None:
+            collect_targets(obj, alias_name=raw_name)
+
+    if not resolved_shapes:
+        raise ValueError(f"No convertible CAD shapes found for target(s): {target_names}")
+
+    writer = GlbWriter()
+    resolved_target_names = []
+    for shape_name, (obj, aliases) in resolved_shapes.items():
+        shape = obj.Shape
+        local_shape, _ = _shape_in_local_frame(obj, shape)
+        info = gui_info.get(shape_name, {})
+        rgb = info.get("color") or DEFAULT_RGB
+        trans = info.get("transparency", 0.0)
+        face_colors = info.get("face_colors") or None
+        mesh_idx = writer.add_mesh_from_shape(shape_name, local_shape, rgb, trans, face_colors, hd_mode=True)
+        if mesh_idx is not None:
+            extras = {
+                "realName": shape_name,
+                "aliases": sorted(aliases),
+                "label": getattr(obj, "Label", shape_name) or shape_name,
+                "hdRefined": True,
+                "colorHex": _rgb_to_hex(rgb),
+                "transparency": round(float(trans), 3),
+            }
+            node_idx = writer.add_node(extras["label"], mesh_idx=mesh_idx, matrix=None, extras=extras)
+            writer.root_nodes.append(node_idx)
+            resolved_target_names.append(shape_name)
+
+    if len(writer.meshes) == 0:
+        raise ValueError("HD GLB builder produced 0 meshes")
+
+    writer.write_glb(output_glb_path)
+    return {
+        "meshes": len(writer.meshes),
+        "nodes": len(writer.nodes),
+        "resolvedTargets": resolved_target_names,
+        "size_bytes": os.path.getsize(output_glb_path),
+    }
+
+
+def build_hd_glb_from_step(step_file_path: str, target_names: list, output_glb_path: str) -> dict:
+    """Import a .STEP/.STP file in headless FreeCAD C++ and emit an HD mini-.glb for target part(s)."""
+    import Import
+
+    doc_name = "StepHdRefineDoc"
+    if doc_name in FreeCAD.listDocuments():
+        FreeCAD.closeDocument(doc_name)
+    doc = FreeCAD.newDocument(doc_name)
+    try:
+        FreeCAD.setActiveDocument(doc.Name)
+        ret = Import.insert(str(step_file_path), doc.Name)
+        step_gui = _parse_step_import_colors(ret)
+        return build_hd_glb_for_parts(doc, target_names, output_glb_path, temp_dir=None, extra_gui_info=step_gui)
     finally:
         if doc.Name in FreeCAD.listDocuments():
             FreeCAD.closeDocument(doc.Name)
