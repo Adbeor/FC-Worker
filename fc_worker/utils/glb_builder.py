@@ -615,7 +615,7 @@ class GlbWriter:
 
         if use_per_face:
             faces = shape.Faces
-            tol = max(0.05, min(1.0, diag * 0.0015))
+            tol = max(0.05, min(0.35, diag * 0.0005))
             buckets = {}  # mat_idx -> [positions_flat, indices_flat, vert_count]
             for f_idx, face in enumerate(faces):
                 try:
@@ -647,24 +647,21 @@ class GlbWriter:
                 if prim is not None:
                     primitives.append(prim)
         else:
-            # Fast multithreaded C++ tessellation via MeshPart.meshFromShape (engineering-grade precision, no destructive decimation)
+            # Fast multithreaded C++ tessellation via MeshPart.meshFromShape (engineering-grade absolute precision)
             verts = None
             facets = None
             if MeshPart is not None:
                 try:
-                    if n_faces > 1500:
-                        # STL-converted-to-BRep solids already consist of flat planar faces; relative 0.5 preserves every flat face exactly
-                        lin_defl, ang_defl = 0.5, 0.35
-                    elif n_faces > 300:
-                        lin_defl, ang_defl = 0.2, 0.25
-                    else:
-                        # Standard CAD parts (cylinders, holes, fillets): ~32 segments/circle for accurate measurement & crisp silhouettes
-                        lin_defl, ang_defl = 0.1, 0.2
+                    # Absolute linear deflection scaled gently only for huge >1m assemblies,
+                    # with 0.12 rad (~6.9 deg, ~52 segments/circle) so cylinders/radii are always round
+                    # even on mixed STL+BRep shapes with >1500 planar faces.
+                    lin_defl = max(0.08, min(0.35, diag * 0.0004))
+                    ang_defl = 0.12
                     mesh_obj = MeshPart.meshFromShape(
                         Shape=shape,
                         LinearDeflection=lin_defl,
                         AngularDeflection=ang_defl,
-                        Relative=True,
+                        Relative=False,
                     )
                     verts, facets = mesh_obj.Topology
                 except Exception as ex:
