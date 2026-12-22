@@ -647,21 +647,28 @@ class GlbWriter:
                 if prim is not None:
                     primitives.append(prim)
         else:
-            # Fast multithreaded C++ tessellation via MeshPart.meshFromShape (engineering-grade absolute precision)
+            # Fast multithreaded C++ tessellation via MeshPart.meshFromShape (engineering-grade adaptive tiers)
             verts = None
             facets = None
             if MeshPart is not None:
                 try:
-                    # Absolute linear deflection scaled gently only for huge >1m assemblies,
-                    # with 0.12 rad (~6.9 deg, ~52 segments/circle) so cylinders/radii are always round
-                    # even on mixed STL+BRep shapes with >1500 planar faces.
-                    lin_defl = max(0.08, min(0.35, diag * 0.0004))
-                    ang_defl = 0.12
+                    if n_faces > 10000:
+                        # STL-converted-to-BRep solids (>10k faces): 99.9% are already flat planar triangles,
+                        # so using fine angular deflection (0.15 rad ~= 42 segs/circle) costs almost zero extra
+                        # triangles while keeping any real analytical cylinders/radii completely round!
+                        lin_defl, ang_defl = 0.15, 0.15
+                    elif n_faces > 500:
+                        # Dense perforated/patterned CAD parts (e.g. filters/screens with 1000+ micro-cylinders):
+                        # moderate angular deflection prevents millions of micro-hole triangles & RAM spikes.
+                        lin_defl, ang_defl = 0.45, 0.32
+                    else:
+                        # Standard CAD parts (<= 500 faces): ~45 segments/circle for crisp holes, shafts & fillets.
+                        lin_defl, ang_defl = 0.12, 0.14
                     mesh_obj = MeshPart.meshFromShape(
                         Shape=shape,
                         LinearDeflection=lin_defl,
                         AngularDeflection=ang_defl,
-                        Relative=False,
+                        Relative=True,
                     )
                     verts, facets = mesh_obj.Topology
                 except Exception as ex:
