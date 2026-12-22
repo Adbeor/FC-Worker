@@ -647,29 +647,25 @@ class GlbWriter:
                 if prim is not None:
                     primitives.append(prim)
         else:
-            # Fast multithreaded C++ tessellation via MeshPart.meshFromShape (low RAM, 10x faster on huge shapes)
+            # Fast multithreaded C++ tessellation via MeshPart.meshFromShape (engineering-grade precision, no destructive decimation)
             verts = None
             facets = None
             if MeshPart is not None:
                 try:
                     if n_faces > 1500:
-                        lin_defl, ang_defl = 1.0, 0.6
+                        # STL-converted-to-BRep solids already consist of flat planar faces; relative 0.5 preserves every flat face exactly
+                        lin_defl, ang_defl = 0.5, 0.35
                     elif n_faces > 300:
-                        lin_defl, ang_defl = 0.4, 0.45
+                        lin_defl, ang_defl = 0.2, 0.25
                     else:
-                        lin_defl, ang_defl = 0.25, 0.35
+                        # Standard CAD parts (cylinders, holes, fillets): ~32 segments/circle for accurate measurement & crisp silhouettes
+                        lin_defl, ang_defl = 0.1, 0.2
                     mesh_obj = MeshPart.meshFromShape(
                         Shape=shape,
                         LinearDeflection=lin_defl,
                         AngularDeflection=ang_defl,
                         Relative=True,
                     )
-                    # Cap ultra-dense meshes (> 80k tris) with C++ quadric decimation (~0.08s) for smooth 60fps web viewing
-                    if mesh_obj.CountFacets > 80000:
-                        try:
-                            mesh_obj.decimate(0.35, 0.5)
-                        except Exception:
-                            pass
                     verts, facets = mesh_obj.Topology
                 except Exception as ex:
                     logger.warning(f"MeshPart.meshFromShape failed for {name}, falling back to shape.tessellate: {ex}")
