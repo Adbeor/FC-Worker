@@ -17,5 +17,6 @@ logger.info("Imports successful!")
 from fc_worker.model_configurer import model_configurer_command
 from fc_worker.exporter import export_command
 from fc_worker.code_runner import run_code_snippet_command
+from fc_worker.part_refiner import refine_part_command
 
-__all__ = ["model_configurer_command", "export_command", "run_code_snippet_command"]
+__all__ = ["model_configurer_command", "export_command", "run_code_snippet_command", "refine_part_command"]
