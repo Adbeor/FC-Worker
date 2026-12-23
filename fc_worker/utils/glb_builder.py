@@ -580,6 +580,136 @@ class GlbWriter:
             "mode": 4,  # TRIANGLES
         }
 
+    def _add_line_primitive(self, positions_flat, indices_flat):
+        """Append a glTF 2.0 LINES (mode=1) primitive for exact CAD B-Rep topological edges."""
+        num_verts = len(positions_flat) // 3
+        num_indices = len(indices_flat)
+        if num_verts == 0 or num_indices < 2:
+            return None
+
+        min_x = min_y = min_z = float("inf")
+        max_x = max_y = max_z = float("-inf")
+        for i in range(0, len(positions_flat), 3):
+            x = positions_flat[i]
+            y = positions_flat[i + 1]
+            z = positions_flat[i + 2]
+            if x < min_x: min_x = x
+            if x > max_x: max_x = x
+            if y < min_y: min_y = y
+            if y > max_y: max_y = y
+            if z < min_z: min_z = z
+            if z > max_z: max_z = z
+
+        pos_arr = array.array("f", positions_flat)
+        if pos_arr.itemsize != 4:
+            pos_bytes = struct.pack(f"<{len(positions_flat)}f", *positions_flat)
+        else:
+            pos_bytes = pos_arr.tobytes()
+
+        pos_bv = self._append_bytes(pos_bytes, 34962)  # ARRAY_BUFFER
+        pos_acc = len(self.accessors)
+        self.accessors.append({
+            "bufferView": pos_bv,
+            "componentType": 5126,  # FLOAT
+            "count": num_verts,
+            "type": "VEC3",
+            "min": [min_x, min_y, min_z],
+            "max": [max_x, max_y, max_z],
+        })
+
+        if num_verts < 65536:
+            idx_arr = array.array("H", indices_flat)
+            idx_bytes = idx_arr.tobytes()
+            idx_comp_type = 5123  # UNSIGNED_SHORT
+        else:
+            idx_arr = array.array("I", indices_flat)
+            idx_bytes = idx_arr.tobytes()
+            idx_comp_type = 5125  # UNSIGNED_INT
+
+        idx_bv = self._append_bytes(idx_bytes, 34963)  # ELEMENT_ARRAY_BUFFER
+        idx_acc = len(self.accessors)
+        self.accessors.append({
+            "bufferView": idx_bv,
+            "componentType": idx_comp_type,
+            "count": num_indices,
+            "type": "SCALAR",
+        })
+
+        return {
+            "attributes": {"POSITION": pos_acc},
+            "indices": idx_acc,
+            "mode": 1,  # LINES
+        }
+
+    def _build_brep_edges_primitive(self, shape, n_faces: int, diag: float, hd_mode: bool = False):
+        """
+        Extract real CAD B-Rep topological edges (excluding degenerate & closed-surface seam edges)
+        so Flat Lines & Wireframe modes render exact FreeCAD-grade edges (chamfers, fillets, gear teeth)
+        with zero client-side EdgesGeometry guesswork.
+        """
+        # Skip STL-converted-to-BRep shapes (>5000 faces) to avoid triangular spiderweb edges
+        if n_faces > 5000:
+            return None
+        try:
+            n_edges = shape.countElement("Edge") if hasattr(shape, "countElement") else len(shape.Edges)
+            if n_edges == 0 or n_edges > 12000:
+                return None
+            edges = shape.Edges
+        except Exception:
+            return None
+
+        if hd_mode:
+            edge_defl = max(0.015, min(0.06, diag * 0.00018))
+        elif n_faces > 1000:
+            edge_defl = max(0.15, min(0.5, diag * 0.0015))
+        else:
+            edge_defl = max(0.05, min(0.25, diag * 0.0005))
+
+        pos_flat = []
+        idx_flat = []
+        v_count = 0
+
+        for edge in edges:
+            try:
+                if getattr(edge, "Degenerated", False):
+                    continue
+                # Filter internal seam edges of closed periodic surfaces (cylinders, cones, spheres, toroids)
+                adj = shape.ancestorsOfType(edge, Part.Face)
+                if len(adj) == 1:
+                    try:
+                        if edge.isSeam(adj[0]):
+                            continue
+                    except Exception:
+                        pass
+
+                curve_name = type(edge.Curve).__name__
+                if curve_name == "Line" and len(edge.Vertexes) >= 2:
+                    p0 = edge.Vertexes[0].Point
+                    p1 = edge.Vertexes[-1].Point
+                    pos_flat.extend((p0.x, p0.y, p0.z, p1.x, p1.y, p1.z))
+                    idx_flat.extend((v_count, v_count + 1))
+                    v_count += 2
+                else:
+                    pts = edge.discretize(Deflection=edge_defl)
+                    n_pts = len(pts)
+                    if n_pts < 2:
+                        continue
+                    base = v_count
+                    for pt in pts:
+                        pos_flat.append(pt.x)
+                        pos_flat.append(pt.y)
+                        pos_flat.append(pt.z)
+                    for k in range(n_pts - 1):
+                        idx_flat.append(base + k)
+                        idx_flat.append(base + k + 1)
+                    v_count += n_pts
+            except Exception:
+                continue
+
+        if not idx_flat:
+            return None
+        return self._add_line_primitive(pos_flat, idx_flat)
+
     def add_mesh_from_shape(self, name: str, shape, base_rgb, base_transparency: float = 0.0, face_colors=None, hd_mode: bool = False):
         """Tessellate a FreeCAD Part.Shape in C++ and append as a glTF mesh."""
         if shape is None or shape.isNull():
@@ -716,6 +846,11 @@ class GlbWriter:
 
         if not primitives:
             return None
+
+        # Append native B-Rep topological edges as a glTF LINES primitive (mode=1)
+        edge_prim = self._build_brep_edges_primitive(shape, n_faces, diag, hd_mode=hd_mode)
+        if edge_prim is not None:
+            primitives.append(edge_prim)
 
         mesh_idx = len(self.meshes)
         self.meshes.append({
